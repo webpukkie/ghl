@@ -265,9 +265,10 @@ fn hid_usb_parent(dev: &Path) -> Option<PathBuf> {
     None
 }
 
-fn aura_devs() -> &'static [AuraDev] {
-    static DEVS: OnceLock<Vec<AuraDev>> = OnceLock::new();
-    DEVS.get_or_init(|| {
+fn aura_devs() -> Vec<AuraDev> {
+    // Not cached: the I2C keyboard can appear after this process starts
+    // (boot-time apply), and a cached empty list would make every retry fail.
+    {
         let mut probes = Vec::new();
         for i in 0..32 {
             let node = format!("hidraw{i}");
@@ -316,7 +317,7 @@ fn aura_devs() -> &'static [AuraDev] {
         // Prefer known AURA keyboards in front so handshake targets them first.
         out.sort_by_key(|d| !d.aura);
         out
-    })
+    }
 }
 
 fn asus_hidraw_devs() -> Vec<String> {
@@ -336,10 +337,14 @@ fn asus_hidraw_devs() -> Vec<String> {
         .collect()
 }
 
-fn asus_aura_init_done() -> &'static bool {
-    static DONE: OnceLock<bool> = OnceLock::new();
-    DONE.get_or_init(|| {
-        let mut ok = false;
+fn asus_aura_init_done() -> bool {
+    // Retried on every call until it succeeds, so an early boot attempt that
+    // ran before the keyboard was ready does not disable the init for good.
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    let mut ok = false;
         // The FA608-series I2C-HID keyboard (0x19B6) ships in a factory
         // "backlight OOBE" state that keeps the keyboard dark; disable it
         // once with an exact-size (not 64-padded) feature report.
@@ -359,8 +364,11 @@ fn asus_aura_init_done() -> &'static bool {
         for d in aura_devs().iter().filter(|d| d.aura && d.product == KBD_I2C_PID) {
             ok |= aura_write_dev(d, &[0x5D, 0xC0, 0x03, 0x01], 64);
         }
-        ok || a || b
-    })
+        let done = ok || a || b;
+        if done {
+            DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        done
 }
 
 fn asus_hidraw_write(pkt: &[u8]) -> bool {
@@ -4330,7 +4338,7 @@ impl App {
                 line(out, &mut y, format!(" Fan curve: {fan_name}"), false)?;
                 for (i, (t, p)) in self.curve.iter().enumerate() {
                     let bar = "█".repeat((*p / 5) as usize);
-                    line(out, &mut y, format!("  {:>3}°C  {:>3}%  {}", t, p, bar), self.pt == i + 1)?;
+                    line(out, &mut y, format!("  {:>3}°C  {:>3}%  {}", t, p, bar), self.pt == i + 2)?;
                 }
                 line(out, &mut y, "", false)?;
                 line(out, &mut y, format!(" {}", self.msg), false)?;
