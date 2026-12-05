@@ -2186,6 +2186,75 @@ fn running_game_candidates() -> Vec<String> {
     out
 }
 
+fn init_is_systemd() -> bool {
+    Path::new("/run/systemd/system").exists()
+}
+
+fn init_is_openrc() -> bool {
+    Path::new("/run/openrc").exists()
+        || env::var("PATH").map(|p| {
+            p.split(':')
+                .any(|d| Path::new(&format!("{d}/rc-update")).exists())
+        })
+        .unwrap_or(false)
+}
+
+/// Install + start the boot-time `ghl apply` service for the running init
+/// system. Without it the AURA keyboard init (OOBE-disable + handshake) never
+/// runs at boot on systemd-less setups (Artix/OpenRC) and the keyboard stays
+/// dark until manually re-applied.
+fn service_install() -> Result<String, String> {
+    if init_is_openrc() {
+        let script = "#!/sbin/openrc-run\n\
+            description=\"ghl hardware settings apply\"\n\
+            \n\
+            depend() {\n\
+            \tneed localmount\n\
+            \tafter bootmisc\n\
+            }\n\
+            \n\
+            start() {\n\
+            \tebegin \"Applying ghl hardware settings\"\n\
+            \t/usr/local/bin/ghl apply\n\
+            \teend $?\n\
+            }\n";
+        let path = Path::new("/etc/init.d/ghl");
+        wr(path, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+        }
+        let _ = run_quiet("rc-update", &["add", "ghl", "default"]);
+        let started = run_quiet("rc-service", &["ghl", "start"]);
+        Ok(format!(
+            "installed OpenRC service /etc/init.d/ghl ({}); enable at boot with: rc-update add ghl default",
+            if started { "started" } else { "not started this session" }
+        ))
+    } else if init_is_systemd() {
+        let unit = "[Unit]\n\
+            Description=ghl hardware settings apply\n\
+            After=multi-user.target\n\
+            \n\
+            [Service]\n\
+            Type=oneshot\n\
+            ExecStart=/usr/local/bin/ghl apply\n\
+            \n\
+            [Install]\n\
+            WantedBy=multi-user.target\n";
+        let path = Path::new("/etc/systemd/system/ghl.service");
+        wr(path, unit)?;
+        let _ = run_quiet("systemctl", &["daemon-reload"]);
+        let _ = run_quiet("systemctl", &["enable", "--now", "ghl.service"]);
+        Ok("installed & enabled systemd service: ghl.service".into())
+    } else {
+        Err(
+            "neither systemd nor OpenRC detected - run 'ghl apply' from your init scripts manually"
+                .into(),
+        )
+    }
+}
+
 fn gamemode_daemon_alive() -> bool {
     fs::read_to_string("/run/ghl-gamemode.pid")
         .ok()
@@ -3262,14 +3331,15 @@ fn usage() {
          ghl autobright on|off\n\
          ghl nvfix on|off|apply\n\
          ghl cpuboost [silent|balanced|turbo] on|off|auto   (per-mode boost, no mode = current)\n\
+         ghl service                                          (install boot-apply service, systemd/OpenRC)\n\
          ghl apply                                            (restore saved config at boot)\n\
          ghl gamemode status|list|running\n\
-         ghl gamemode daemon                                  (run auto-perf loop, use with systemd)\n\
+         ghl gamemode daemon                                  (run auto-perf loop; use with init service)\n\
          ghl gamemode add anyexe|<ExeName.exe>\n\
          ghl gamemode toggle|enable|disable <pattern>\n\
          ghl gamemode remove <pattern>\n\
          ghl gamemode mode silent|balanced|turbo\n\
-         ghl gamemode service                                 (install & enable systemd service)\n\
+         ghl gamemode service                                 (install & enable service, systemd/OpenRC)\n\
          ghl gamemode clear"
     );
 }
@@ -3410,6 +3480,7 @@ fn run_cli(a: &[String], cfg: &mut Cfg) -> Result<(), String> {
                 );
             }
         }
+        ["service" | "install-service"] => println!("{}", service_install()?),
         ["ryzen" | "ryzenadj", ref rest @ ..] => run_ryzen_cli(rest, cfg)?,
         ["gpu", g] => {
             let g = Gpu::parse(g).ok_or("gpu: igpu|hybrid|dgpu")?;
@@ -3651,10 +3722,19 @@ fn run_cli(a: &[String], cfg: &mut Cfg) -> Result<(), String> {
                     if gamemode_daemon_alive() {
                         println!("daemon           : running");
                     } else {
-                        let unit = Path::new("/etc/systemd/system/ghl-gamemode.service").exists();
+                        let openrc = init_is_openrc() && !init_is_systemd();
+                        let unit = if openrc {
+                            Path::new("/etc/init.d/ghl-gamemode").exists()
+                        } else {
+                            Path::new("/etc/systemd/system/ghl-gamemode.service").exists()
+                        };
                         println!("daemon           : NOT running - game rules will not auto-apply");
                         if unit {
-                            println!("                   fix: sudo systemctl start ghl-gamemode");
+                            if openrc {
+                                println!("                   fix: sudo rc-service ghl-gamemode start");
+                            } else {
+                                println!("                   fix: sudo systemctl start ghl-gamemode");
+                            }
                         } else {
                             println!("                   fix: sudo ghl gamemode service");
                         }
@@ -3811,12 +3891,42 @@ fn run_cli(a: &[String], cfg: &mut Cfg) -> Result<(), String> {
                     println!("game mode target set to: {}", mode.name());
                 }
                 ["service" | "install-service"] => {
-                    let svc_content = "[Unit]\nDescription=ghl game mode — auto performance switching on game launch\nAfter=multi-user.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/ghl gamemode daemon\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n";
-                    let path = Path::new("/etc/systemd/system/ghl-gamemode.service");
-                    wr(path, svc_content)?;
-                    let _ = run_quiet("systemctl", &["daemon-reload"]);
-                    let _ = run_quiet("systemctl", &["enable", "--now", "ghl-gamemode.service"]);
-                    println!("installed & started systemd service: ghl-gamemode.service");
+                    if init_is_openrc() && !init_is_systemd() {
+                        let script = "#!/sbin/openrc-run\n\
+                            description=\"ghl game mode - auto performance switching on game launch\"\n\
+                            \n\
+                            depend() {\n\
+                            \tneed localmount\n\
+                            \tafter bootmisc\n\
+                            }\n\
+                            \n\
+                            command=\"/usr/local/bin/ghl\"\n\
+                            command_args=\"gamemode daemon\"\n\
+                            command_background=\"yes\"\n\
+                            pidfile=\"/run/ghl-gamemode.pid\"\n";
+                        let path = Path::new("/etc/init.d/ghl-gamemode");
+                        wr(path, script)?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ =
+                                fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+                        }
+                        let _ = run_quiet("rc-update", &["add", "ghl-gamemode", "default"]);
+                        let _ = run_quiet("rc-service", &["ghl-gamemode", "start"]);
+                        println!(
+                            "installed & started OpenRC service: /etc/init.d/ghl-gamemode"
+                        );
+                    } else {
+                        let svc_content = "[Unit]\nDescription=ghl game mode — auto performance switching on game launch\nAfter=multi-user.target\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/ghl gamemode daemon\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n";
+                        let path =
+                            Path::new("/etc/systemd/system/ghl-gamemode.service");
+                        wr(path, svc_content)?;
+                        let _ = run_quiet("systemctl", &["daemon-reload"]);
+                        let _ = run_quiet("systemctl",
+                            &["enable", "--now", "ghl-gamemode.service"]);
+                        println!("installed & started systemd service: ghl-gamemode.service");
+                    }
                 }
                 ["clear"] => {
                     cfg.game_rules.clear();
@@ -4849,8 +4959,14 @@ fn main() {
     let euid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1);
     if euid != 0 && !read_only {
         let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("ghl"));
-        let e = Command::new("sudo").arg(exe).args(&args).exec();
-        eprintln!("need root (sudo failed: {e})");
+        let e = Command::new("sudo").arg(&exe).args(&args).exec();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            // doas-based setups (common on Artix/OpenRC)
+            let e2 = Command::new("doas").arg(&exe).args(&args).exec();
+            eprintln!("need root (sudo/doas failed: {e2})");
+        } else {
+            eprintln!("need root (sudo failed: {e})");
+        }
         std::process::exit(1);
     }
     if euid == 0 {
