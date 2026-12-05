@@ -3332,7 +3332,8 @@ fn usage() {
          ghl gpuoc max <mhz>                                  (cap max GPU clock; 0 = remove)\n\
          ghl gpuoc offset <±mhz>                              (GPU P-State 0 core offset)\n\
          ghl gpuoc mem-offset <±mhz>                          (VRAM P-State 0 offset)\n\
-         ghl gpuoc clear                                      (reset all to stock)\n\
+         ghl gpuoc clear                                      (reset all to stock)\
+         (same clock tuning also in the TUI: main menu → NVIDIA Clock Tuning)\n\
          ghl overdrive on|off\n\
          ghl webcam on|off\n\
          ghl touchpad on|off\n\
@@ -3969,7 +3970,7 @@ fn run_cli(a: &[String], cfg: &mut Cfg) -> Result<(), String> {
 
 // ───────────────────────── TUI ─────────────────────────
 
-const MAIN_ROWS: usize = 13;
+const MAIN_ROWS: usize = 14;
 
 fn line(out: &mut impl Write, y: &mut u16, s: impl fmt::Display, sel: bool) -> io::Result<()> {
     queue!(out, MoveTo(0, *y))?;
@@ -3992,6 +3993,7 @@ enum Screen {
     Rgb,
     Ryzen,
     GameMode,
+    NvTune,
 }
 
 struct App {
@@ -4003,6 +4005,7 @@ struct App {
     rgb_edit: Rgb,
     hex_buf: String,
     ryzen_row: usize,
+    nvt_row: usize,
     ryzen_edit: RyzenCfg,
     fans: Vec<(u8, &'static str)>,
     fan_i: usize,
@@ -4043,6 +4046,7 @@ impl App {
             rgb_edit: rgb_init,
             hex_buf: String::new(),
             ryzen_row: 0,
+            nvt_row: 0,
             ryzen_edit: ryzen_init,
             fans,
             fan_i: 0,
@@ -4289,6 +4293,23 @@ impl App {
                     self.row == 12,
                 )?;
 
+                let nv_tune =
+                    match (self.cfg.gpu_clock_offset, self.cfg.gpu_mem_offset, self.cfg.gpu_max_clock) {
+                        (None, None, None) => "stock".to_string(),
+                        (g, m, c) => format!(
+                            "core {:+} / mem {:+} / cap {}",
+                            g.unwrap_or(0),
+                            m.unwrap_or(0),
+                            c.map_or("off".to_string(), |x| x.to_string())
+                        ),
+                    };
+                line(
+                    out,
+                    &mut y,
+                    format!(" NVIDIA Clock Tuning            {nv_tune}  (Enter: open)"),
+                    self.row == 13,
+                )?;
+
                 line(out, &mut y, "", false)?;
                 line(out, &mut y, self.cpu_stat.fmt_line("CPU"), false)?;
                 line(out, &mut y, self.gpu_stat.fmt_line("GPU"), false)?;
@@ -4469,6 +4490,44 @@ impl App {
                     false,
                 )?;
             }
+            Screen::NvTune => {
+                let fmt = |v: Option<i32>, unit: &str| {
+                    v.map_or("unset".to_string(), |x| format!("{x:+} {unit}"))
+                };
+                let rows = [
+                    format!(
+                        " GPU core clock offset (P0)     {}",
+                        fmt(self.cfg.gpu_clock_offset, "MHz")
+                    ),
+                    format!(
+                        " GPU memory clock offset (P0)   {}",
+                        fmt(self.cfg.gpu_mem_offset, "MHz")
+                    ),
+                    format!(
+                        " GPU max clock cap               {}",
+                        self
+                            .cfg
+                            .gpu_max_clock
+                            .map_or("unset".to_string(), |x| format!("{x} MHz"))
+                    ),
+                    " Apply & save".to_string(),
+                    " Reset to stock".to_string(),
+                ];
+                line(out, &mut y, " NVIDIA Clock Tuning (NVML)", false)?;
+                line(out, &mut y, "", false)?;
+                for (i, r) in rows.iter().enumerate() {
+                    line(out, &mut y, r.clone(), self.nvt_row == i)?;
+                }
+                line(out, &mut y, "", false)?;
+                line(out, &mut y, format!(" {}", self.msg), false)?;
+                line(out, &mut y, "", false)?;
+                line(
+                    out,
+                    &mut y,
+                    " ↑↓ select  ←→ step  [ ] big step  0/Bksp unset  Enter apply/reset  Esc back",
+                    false,
+                )?;
+            }
             Screen::GameMode => {
                 let gm_target = self.cfg.game_mode.unwrap_or(Mode::Turbo);
                 let ms: Vec<String> = MODES
@@ -4635,6 +4694,13 @@ impl App {
                                 self.gamemode_sel = 0;
                                 self.msg.clear();
                                 self.screen = Screen::GameMode;
+                            }
+                        }
+                        13 => {
+                            if matches!(k, KeyCode::Enter | KeyCode::Char(' ')) {
+                                self.nvt_row = 0;
+                                self.msg.clear();
+                                self.screen = Screen::NvTune;
                             }
                         }
                         _ => {}
@@ -4828,6 +4894,76 @@ impl App {
                             .map(|_| "ryzenadj overrides cleared & saved".into())
                     };
                     self.report(r);
+                }
+                _ => {}
+            },
+            Screen::NvTune => match k {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.msg.clear();
+                    self.screen = Screen::Main;
+                }
+                KeyCode::Up | KeyCode::Char('k') => self.nvt_row = (self.nvt_row + 4) % 5,
+                KeyCode::Down | KeyCode::Char('j') => self.nvt_row = (self.nvt_row + 1) % 5,
+                KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l' | '[' | ']') => {
+                    let dir: i32 =
+                        if matches!(k, KeyCode::Left | KeyCode::Char('h' | '[')) { -1 } else { 1 };
+                    let big = usize::from(matches!(k, KeyCode::Char('[' | ']')));
+                    let step = [[25, 50, 15], [100, 500, 100]][big][self.nvt_row.min(2)] * dir;
+                    match self.nvt_row {
+                        0 => {
+                            let v = self.cfg.gpu_clock_offset.unwrap_or(0) + step;
+                            self.cfg.gpu_clock_offset = Some(v.clamp(-500, 500));
+                        }
+                        1 => {
+                            let v = self.cfg.gpu_mem_offset.unwrap_or(0) + step;
+                            self.cfg.gpu_mem_offset = Some(v.clamp(-1000, 3000));
+                        }
+                        2 => {
+                            let v = self.cfg.gpu_max_clock.map_or(3090, |m| m as i32) + step;
+                            self.cfg.gpu_max_clock = Some(v.clamp(300, 3500) as u32);
+                        }
+                        _ => {}
+                    }
+                }
+                KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('0') => {
+                    match self.nvt_row {
+                        0 => self.cfg.gpu_clock_offset = None,
+                        1 => self.cfg.gpu_mem_offset = None,
+                        2 => self.cfg.gpu_max_clock = None,
+                        _ => {}
+                    }
+                }
+                KeyCode::Enter if self.nvt_row == 3 => {
+                    let msgs = gpu_oc_apply(&mut self.cfg);
+                    let _ = self.cfg.save();
+                    let text = if msgs.is_empty() {
+                        "nvidia: nothing configured".to_string()
+                    } else {
+                        msgs.join("; ")
+                    };
+                    self.report(Ok(text));
+                }
+                KeyCode::Enter if self.nvt_row == 4 => {
+                    self.cfg.gpu_clock_offset = None;
+                    self.cfg.gpu_mem_offset = None;
+                    self.cfg.gpu_max_clock = None;
+                    let mut msgs: Vec<String> = Vec::new();
+                    if let Ok(nv) = unsafe { nvml_open() } {
+                        let r1 = unsafe { (nv.reset_gpu_locked_clocks)(nv.dev) };
+                        let r2 = unsafe { (nv.reset_mem_locked_clocks)(nv.dev) };
+                        msgs.push(if r1 == 0 && r2 == 0 {
+                            "gpu-oc: clock locks reset".into()
+                        } else {
+                            format!("gpu-oc: lock reset returned NVML errors {r1}/{r2}")
+                        });
+                        let _ = nvml_offset_set(&nv, NVML_CLOCK_GRAPHICS, 0);
+                        let _ = nvml_offset_set(&nv, NVML_CLOCK_MEM, 0);
+                        msgs.push("gpu-oc: offsets reset to 0".into());
+                    } else {
+                        msgs.push("gpu-oc: NVML unavailable (nvidia driver not loaded?)".into());
+                    }
+                    let _ = self.cfg.save();
+                    self.report(Ok(msgs.join("; ")));
                 }
                 _ => {}
             },
