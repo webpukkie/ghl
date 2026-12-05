@@ -1320,7 +1320,7 @@ fn cpu_boost_set(on: bool) -> Result<(), String> {
 
 /// Default boost policy: Silent disables boost; Balanced and Turbo enable it.
 fn cpu_boost_default_for_mode(mode: Mode) -> bool {
-    !matches!(mode, Mode::Silent)
+    matches!(mode, Mode::Turbo)
 }
 
 /// Resolve boost for one mode: per-mode override `cpu_boost.<mode>=on|off`
