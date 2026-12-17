@@ -2207,12 +2207,54 @@ fn init_is_openrc() -> bool {
         .unwrap_or(false)
 }
 
+fn init_is_dinit() -> bool {
+    // dinit keeps its control socket in /run/dinit when running as PID 1.
+    Path::new("/run/dinit").exists()
+        || env::var("PATH").map(|p| {
+            p.split(':')
+                .any(|d| Path::new(&format!("{d}/dinitctl")).exists())
+        })
+        .unwrap_or(false)
+}
+
+/// Enable a system dinit service: prefer `dinitctl enable` (live init), fall
+/// back to symlinking into the boot runlevel group for offline setups.
+fn dinit_enable(name: &str) -> bool {
+    if run_quiet("dinitctl", &["enable", name]) {
+        return true;
+    }
+    let boot_d = Path::new("/etc/dinit.d/boot.d");
+    if boot_d.is_dir() {
+        let link = boot_d.join(name);
+        let _ = fs::remove_file(&link);
+        return fs::symlink(Path::new("/etc/dinit.d").join(name), link).is_ok();
+    }
+    false
+}
+
 /// Install + start the boot-time `ghl apply` service for the running init
 /// system. Without it the AURA keyboard init (OOBE-disable + handshake) never
 /// runs at boot on systemd-less setups (Artix/OpenRC) and the keyboard stays
 /// dark until manually re-applied.
 fn service_install() -> Result<String, String> {
-    if init_is_openrc() {
+    if init_is_dinit() {
+        let svc = "# ghl hardware settings apply\n\
+            type = scripted\n\
+            command = /usr/local/bin/ghl apply\n\
+            logfile = /var/log/ghl-apply.log\n";
+        let path = Path::new("/etc/dinit.d/ghl");
+        wr(path, svc)?;
+        let enabled = dinit_enable("ghl");
+        let started = run_quiet("dinitctl", &["start", "ghl"]);
+        Ok(format!(
+            "installed dinit service /etc/dinit.d/ghl ({}); enable at boot with: sudo dinitctl enable ghl",
+            match (enabled, started) {
+                (true, true) => "enabled & started",
+                (true, false) => "enabled at boot",
+                (false, _) => "NOT enabled - run: sudo dinitctl enable ghl",
+            }
+        ))
+    } else if init_is_openrc() {
         let script = "#!/sbin/openrc-run\n\
             description=\"ghl hardware settings apply\"\n\
             \n\
@@ -2257,7 +2299,7 @@ fn service_install() -> Result<String, String> {
         Ok("installed & enabled systemd service: ghl.service".into())
     } else {
         Err(
-            "neither systemd nor OpenRC detected - run 'ghl apply' from your init scripts manually"
+            "neither systemd, OpenRC nor dinit detected - run 'ghl apply' from your init scripts manually"
                 .into(),
         )
     }
@@ -3340,7 +3382,7 @@ fn usage() {
          ghl autobright on|off\n\
          ghl nvfix on|off|apply\n\
          ghl cpuboost [silent|balanced|turbo] on|off|auto   (per-mode boost, no mode = current)\n\
-         ghl service                                          (install boot-apply service, systemd/OpenRC)\n\
+         ghl service                                          (install boot-apply service, systemd/OpenRC/dinit)\n\
          ghl apply                                            (restore saved config at boot)\n\
          ghl gamemode status|list|running\n\
          ghl gamemode daemon                                  (run auto-perf loop; use with init service)\n\
@@ -3348,7 +3390,7 @@ fn usage() {
          ghl gamemode toggle|enable|disable <pattern>\n\
          ghl gamemode remove <pattern>\n\
          ghl gamemode mode silent|balanced|turbo\n\
-         ghl gamemode service                                 (install & enable service, systemd/OpenRC)\n\
+         ghl gamemode service                                 (install & enable service, systemd/OpenRC/dinit)\n\
          ghl gamemode clear"
     );
 }
@@ -3731,15 +3773,20 @@ fn run_cli(a: &[String], cfg: &mut Cfg) -> Result<(), String> {
                     if gamemode_daemon_alive() {
                         println!("daemon           : running");
                     } else {
+                        let dinit = init_is_dinit() && !init_is_openrc();
                         let openrc = init_is_openrc() && !init_is_systemd();
-                        let unit = if openrc {
+                        let unit = if dinit {
+                            Path::new("/etc/dinit.d/ghl-gamemode").exists()
+                        } else if openrc {
                             Path::new("/etc/init.d/ghl-gamemode").exists()
                         } else {
                             Path::new("/etc/systemd/system/ghl-gamemode.service").exists()
                         };
                         println!("daemon           : NOT running - game rules will not auto-apply");
                         if unit {
-                            if openrc {
+                            if dinit {
+                                println!("                   fix: sudo dinitctl start ghl-gamemode");
+                            } else if openrc {
                                 println!("                   fix: sudo rc-service ghl-gamemode start");
                             } else {
                                 println!("                   fix: sudo systemctl start ghl-gamemode");
@@ -3900,7 +3947,19 @@ fn run_cli(a: &[String], cfg: &mut Cfg) -> Result<(), String> {
                     println!("game mode target set to: {}", mode.name());
                 }
                 ["service" | "install-service"] => {
-                    if init_is_openrc() && !init_is_systemd() {
+                    if init_is_dinit() {
+                        let svc = "# ghl game mode - auto performance switching on game launch\n\
+                            type = process\n\
+                            command = /usr/local/bin/ghl gamemode daemon\n\
+                            restart = true\n\
+                            restart-delay = 5\n\
+                            logfile = /var/log/ghl-gamemode.log\n";
+                        let path = Path::new("/etc/dinit.d/ghl-gamemode");
+                        wr(path, svc)?;
+                        let _ = dinit_enable("ghl-gamemode");
+                        let _ = run_quiet("dinitctl", &["start", "ghl-gamemode"]);
+                        println!("installed & started dinit service: /etc/dinit.d/ghl-gamemode");
+                    } else if init_is_openrc() && !init_is_systemd() {
                         let script = "#!/sbin/openrc-run\n\
                             description=\"ghl game mode - auto performance switching on game launch\"\n\
                             \n\
