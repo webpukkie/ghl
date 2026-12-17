@@ -2227,7 +2227,8 @@ fn dinit_enable(name: &str) -> bool {
     if boot_d.is_dir() {
         let link = boot_d.join(name);
         let _ = fs::remove_file(&link);
-        return fs::symlink(Path::new("/etc/dinit.d").join(name), link).is_ok();
+        use std::os::unix::fs::symlink;
+        return symlink(Path::new("/etc/dinit.d").join(name), link).is_ok();
     }
     false
 }
