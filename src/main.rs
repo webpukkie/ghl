@@ -2239,9 +2239,28 @@ fn dinit_enable(name: &str) -> bool {
 /// dark until manually re-applied.
 fn service_install() -> Result<String, String> {
     if init_is_dinit() {
+        // dinit boot.d services start before udev/WMI attributes exist, so the
+        // apply must wait for the ASUS platform driver (max 30s) or it silently
+        // fails to set screen_auto_brightness & co.
+        let helper = "#!/bin/sh\n\
+            # wait until ASUS WMI platform attributes exist (max 30s)\n\
+            i=0\n\
+            while [ \"$i\" -lt 30 ]; do\n\
+            \t[ -d /sys/devices/platform/asus-nb-wmi ] && break\n\
+            \ti=$((i+1))\n\
+            \tsleep 1\n\
+            done\n\
+            exec /usr/local/bin/ghl apply\n";
+        let hpath = Path::new("/usr/local/bin/ghl-apply-boot");
+        wr(hpath, helper)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(hpath, fs::Permissions::from_mode(0o755));
+        }
         let svc = "# ghl hardware settings apply\n\
             type = scripted\n\
-            command = /usr/local/bin/ghl apply\n\
+            command = /usr/local/bin/ghl-apply-boot\n\
             logfile = /var/log/ghl-apply.log\n";
         let path = Path::new("/etc/dinit.d/ghl");
         wr(path, svc)?;
