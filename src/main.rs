@@ -188,6 +188,19 @@ extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
     #[link_name = "write"]
     fn raw_write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+const SIGPIPE: i32 = 13;
+const SIG_DFL: usize = 0;
+
+/// Exit quietly like a normal Unix tool when the pipe consumer goes away
+/// (`ghl status | head` etc.), instead of panicking on EPIPE (Rust ignores
+/// SIGPIPE by default).
+fn restore_sigpipe() {
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
+    }
 }
 
 fn hid_uevent_ids(node: &str) -> Option<(u16, u16, u16)> {
@@ -5167,6 +5180,7 @@ fn tui(cfg: Cfg) -> io::Result<()> {
 }
 
 fn main() {
+    restore_sigpipe();
     let args: Vec<String> = env::args().skip(1).collect();
     let read_only = matches!(
         args.first().map(String::as_str),
