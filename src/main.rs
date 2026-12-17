@@ -2263,7 +2263,12 @@ fn service_install() -> Result<String, String> {
             \ti=$((i+1))\n\
             \tsleep 1\n\
             done\n\
-            exec /usr/local/bin/ghl apply\n";
+            # log only if /var/log is writable yet (boot.d may run before localmount)\n\
+            if touch /var/log/ghl-apply.log 2>/dev/null; then\n\
+            \t/usr/local/bin/ghl apply >> /var/log/ghl-apply.log 2>&1\n\
+            else\n\
+            \t/usr/local/bin/ghl apply\n\
+            fi\n";
         let hpath = Path::new("/usr/local/bin/ghl-apply-boot");
         wr(hpath, helper)?;
         #[cfg(unix)]
@@ -2271,10 +2276,11 @@ fn service_install() -> Result<String, String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(hpath, fs::Permissions::from_mode(0o755));
         }
+        // NOTE: no `logfile` here - dinit opens it at launch, before boot.d
+        // has /var mounted read-write, which fails the whole service.
         let svc = "# ghl hardware settings apply\n\
             type = scripted\n\
-            command = /usr/local/bin/ghl-apply-boot\n\
-            logfile = /var/log/ghl-apply.log\n";
+            command = /usr/local/bin/ghl-apply-boot\n";
         let path = Path::new("/etc/dinit.d/ghl");
         wr(path, svc)?;
         let enabled = dinit_enable("ghl");
@@ -3981,12 +3987,28 @@ fn run_cli(a: &[String], cfg: &mut Cfg) -> Result<(), String> {
                 }
                 ["service" | "install-service"] => {
                     if init_is_dinit() {
+                        // wrapper waits for WMI attrs; no `logfile` (dinit opens
+                        // it at launch, before /var is rw in boot.d).
+                        let helper = "#!/bin/sh\n\
+                            i=0\n\
+                            while [ \"$i\" -lt 30 ]; do\n\
+                            \t[ -d /sys/devices/platform/asus-nb-wmi ] && break\n\
+                            \ti=$((i+1))\n\
+                            \tsleep 1\n\
+                            done\n\
+                            exec /usr/local/bin/ghl gamemode daemon\n";
+                        let hpath = Path::new("/usr/local/bin/ghl-gamemode-boot");
+                        wr(hpath, helper)?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(hpath, fs::Permissions::from_mode(0o755));
+                        }
                         let svc = "# ghl game mode - auto performance switching on game launch\n\
                             type = process\n\
-                            command = /usr/local/bin/ghl gamemode daemon\n\
+                            command = /usr/local/bin/ghl-gamemode-boot\n\
                             restart = true\n\
-                            restart-delay = 5\n\
-                            logfile = /var/log/ghl-gamemode.log\n";
+                            restart-delay = 5\n";
                         let path = Path::new("/etc/dinit.d/ghl-gamemode");
                         wr(path, svc)?;
                         let _ = dinit_enable("ghl-gamemode");
