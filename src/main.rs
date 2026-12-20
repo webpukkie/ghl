@@ -2528,7 +2528,12 @@ fn fan_write(n: u8, c: &Curve) -> Result<(), String> {
     let d = hwmon_fan_curve().ok_or("no custom fan curve interface (kernel < 5.17?)")?;
     let en = d.join(format!("pwm{n}_enable"));
     let millis = rd_u32(d.join(format!("pwm{n}_auto_point1_temp"))).is_some_and(|t| t > 255);
-    wr(&en, "2")?;
+    // Reset to firmware control first so the points below are applied from a
+    // clean state. The ASUS custom-curve interface only accepts 0/1 here and
+    // rejects "2" (EINVAL); standard hwmon drivers want "2". Try both, and
+    // don't fail if both are refused (points are writable while enabled).
+    let _ = wr(&en, "2");
+    let _ = wr(&en, "0");
     for (i, (t, p)) in c.iter().enumerate() {
         let t_val = (*t).min(100) * if millis { 1000 } else { 1 };
         let p_val = (*p).min(100) * 255 / 100;
@@ -2546,7 +2551,14 @@ fn fan_write(n: u8, c: &Curve) -> Result<(), String> {
 
 fn fan_default(n: u8) -> Result<(), String> {
     let d = hwmon_fan_curve().ok_or("no custom fan curve interface")?;
-    wr(d.join(format!("pwm{n}_enable")), "2")
+    let en = d.join(format!("pwm{n}_enable"));
+    // "2" = automatic on standard hwmon drivers, but the ASUS custom fan
+    // curve interface rejects it (EINVAL) and uses "0" for firmware control.
+    if wr(&en, "2").is_err() {
+        wr(&en, "0")
+    } else {
+        Ok(())
+    }
 }
 
 fn fan_apply_mode(m: Mode, cfg: &Cfg, fans: &[(u8, &str)]) -> Result<&'static str, String> {
