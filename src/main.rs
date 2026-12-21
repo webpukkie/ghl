@@ -2513,11 +2513,20 @@ fn fan_list() -> Vec<(u8, &'static str)> {
         .collect()
 }
 
+/// Fallback temp labels for drivers that only expose duty levels (no temp
+/// point files - the EC maps levels to its own fixed temperature grid).
+const CURVE_FALLBACK_TEMPS: [u32; 8] = [35, 45, 55, 60, 65, 70, 75, 80];
+
 fn fan_read(n: u8) -> Option<Curve> {
     let d = hwmon_fan_curve()?;
     let mut c: Curve = [(0, 0); 8];
+    let has_temps = d.join("pwm1_auto_point1_temp").exists();
     for (i, p) in c.iter_mut().enumerate() {
-        let t = rd_u32(d.join(format!("pwm{n}_auto_point{}_temp", i + 1)))?;
+        let t = if has_temps {
+            rd_u32(d.join(format!("pwm{n}_auto_point{}_temp", i + 1)))?
+        } else {
+            CURVE_FALLBACK_TEMPS[i] * if rd_u32(d.join("pwm1_auto_point1_pwm")).is_some_and(|w| w > 255) { 1000 } else { 1 }
+        };
         let w = rd_u32(d.join(format!("pwm{n}_auto_point{}_pwm", i + 1)))?;
         *p = (if t > 255 { t / 1000 } else { t }, (w * 100 + 127) / 255);
     }
@@ -2531,6 +2540,9 @@ fn fan_write(n: u8, c: &Curve) -> Result<(), String> {
     // Each auto_point write disables the curve in-kernel, so write all points
     // first and enable the curve last. The kernel rejects falling curves:
     // clamp temps and pwm to be non-decreasing (same approach as g-helper).
+    // Some kernels only expose duty levels (no temp files - the EC uses its
+    // own fixed temperature grid): skip temp writes there.
+    let has_temps = d.join("pwm1_auto_point1_temp").exists();
     let mut last_t = 0u32;
     let mut last_p = 0u32;
     for (i, (t, p)) in c.iter().enumerate() {
@@ -2538,12 +2550,14 @@ fn fan_write(n: u8, c: &Curve) -> Result<(), String> {
         let p = (*p).min(100).max(last_p);
         last_t = t;
         last_p = p;
-        let t_val = t * if millis { 1000 } else { 1 };
+        if has_temps {
+            let t_val = t * if millis { 1000 } else { 1 };
+            wr(
+                d.join(format!("pwm{n}_auto_point{}_temp", i + 1)),
+                t_val.to_string(),
+            )?;
+        }
         let p_val = p * 255 / 100;
-        wr(
-            d.join(format!("pwm{n}_auto_point{}_temp", i + 1)),
-            t_val.to_string(),
-        )?;
         wr(
             d.join(format!("pwm{n}_auto_point{}_pwm", i + 1)),
             p_val.to_string(),
