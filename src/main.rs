@@ -2452,47 +2452,20 @@ fn run_gamemode_daemon() {
 
 // ───────────────────────── fans & CPU/GPU telemetry ─────────────────────────
 
-type Curve = [(u32, u32); 8]; // (°C, percent)
+type Curve = [(u32, u32); 6]; // (°C, percent) - 6 fan levels
 
 const PRESETS: [(&str, Curve); 3] = [
     (
         "quiet",
-        [
-            (40, 0),
-            (50, 0),
-            (60, 15),
-            (65, 25),
-            (70, 35),
-            (75, 45),
-            (80, 60),
-            (90, 85),
-        ],
+        [(40, 0), (55, 15), (65, 25), (75, 40), (85, 60), (95, 85)],
     ),
     (
         "balanced",
-        [
-            (40, 0),
-            (50, 10),
-            (55, 20),
-            (60, 30),
-            (65, 40),
-            (70, 55),
-            (75, 70),
-            (85, 100),
-        ],
+        [(40, 0), (50, 15), (60, 30), (70, 50), (80, 70), (90, 100)],
     ),
     (
         "aggressive",
-        [
-            (35, 20),
-            (45, 30),
-            (55, 45),
-            (60, 55),
-            (65, 65),
-            (70, 80),
-            (75, 90),
-            (80, 100),
-        ],
+        [(35, 20), (45, 35), (55, 50), (65, 65), (75, 85), (85, 100)],
     ),
 ];
 
@@ -2515,11 +2488,11 @@ fn fan_list() -> Vec<(u8, &'static str)> {
 
 /// Fallback temp labels for drivers that only expose duty levels (no temp
 /// point files - the EC maps levels to its own fixed temperature grid).
-const CURVE_FALLBACK_TEMPS: [u32; 8] = [35, 45, 55, 60, 65, 70, 75, 80];
+const CURVE_FALLBACK_TEMPS: [u32; 6] = [40, 50, 60, 70, 80, 90];
 
 fn fan_read(n: u8) -> Option<Curve> {
     let d = hwmon_fan_curve()?;
-    let mut c: Curve = [(0, 0); 8];
+    let mut c: Curve = [(0, 0); 6];
     let has_temps = d.join("pwm1_auto_point1_temp").exists();
     for (i, p) in c.iter_mut().enumerate() {
         let t = if has_temps {
@@ -2542,6 +2515,9 @@ fn fan_write(n: u8, c: &Curve) -> Result<(), String> {
     // clamp temps and pwm to be non-decreasing (same approach as g-helper).
     // Some kernels only expose duty levels (no temp files - the EC uses its
     // own fixed temperature grid): skip temp writes there.
+    // ghl uses 6 levels; the ASUS interface has 8 hardware points, so points
+    // 7-8 are padded with the final clamped values (keeps the 8-file curve
+    // monotonic and leaves the top of the range at the last level's duty).
     let has_temps = d.join("pwm1_auto_point1_temp").exists();
     let mut last_t = 0u32;
     let mut last_p = 0u32;
@@ -2561,6 +2537,20 @@ fn fan_write(n: u8, c: &Curve) -> Result<(), String> {
         wr(
             d.join(format!("pwm{n}_auto_point{}_pwm", i + 1)),
             p_val.to_string(),
+        )?;
+    }
+    // Pad hardware points 7-8 (driver exposes 8, we manage 6).
+    for i in 6..8 {
+        if has_temps {
+            let t_val = last_t * if millis { 1000 } else { 1 };
+            wr(
+                d.join(format!("pwm{n}_auto_point{}_temp", i + 1)),
+                t_val.to_string(),
+            )?;
+        }
+        wr(
+            d.join(format!("pwm{n}_auto_point{}_pwm", i + 1)),
+            (last_p * 255 / 100).to_string(),
         )?;
     }
     wr(&en, "1")
@@ -3011,9 +3001,11 @@ impl Cfg {
                                         Some((t.parse().ok()?, p.parse().ok()?))
                                     })
                                     .collect();
-                                if pts.len() == 8 {
-                                    let mut cv: Curve = [(0, 0); 8];
-                                    cv.copy_from_slice(&pts);
+                                // Accept 6-point (current) and legacy 8-point
+                                // (pre-6-level) saved curves: keep first 6.
+                                if pts.len() >= 6 {
+                                    let mut cv: Curve = [(0, 0); 6];
+                                    cv.copy_from_slice(&pts[..6]);
                                     fan_clamp(&mut cv);
                                     c.curves.insert((m, n), cv);
                                 }
@@ -3435,7 +3427,7 @@ fn usage() {
                                                                npu-tdc,soc-tdc,soc-edc,soc-mhz,fclk-mhz,psave)\n\
          ghl disable-igpu on|off                              (unbind amdgpu & remove iGPU when in dGPU mode)\n\
          ghl disable-npu on|off                               (remove NPU PCI devices 0000:66:00.1 / .0)\n\
-         ghl fan preset quiet|balanced|aggressive             (current mode, all fans)\n\
+         ghl fan preset quiet|balanced|aggressive             (6-level curve, current mode, all fans)\n\
          ghl fan default                                      (back to firmware curve)\n\
          ghl kbdbright 0|1|2|3|off|low|med|high\n\
          ghl kbdcolor <RRGGBB | R G B | R,G,B>\n\
@@ -4508,7 +4500,8 @@ impl App {
                 line(out, &mut y, "", false)?;
                 line(out, &mut y, format!(" {}", self.msg), false)?;
                 line(out, &mut y, "", false)?;
-                line(out, &mut y, " ↑↓ select  ←→ mode/boost/fan  b boost toggle  a automatic  [ ] temp  1/2/3 presets  Enter save+apply  d default  Tab fan  Esc back", false)?;
+                line(out, &mut y, " ↑↓ select  ←→ speed ±5%  [ ] temp ±2°  1/2/3 presets  Enter save+apply  d default  Tab fan  b/a boost  Esc back", false)?;
+                line(out, &mut y, " note: on duty-level drivers (no *_temp files) temps are level labels; EC trigger temps are firmware-fixed", false)?;
             }
             Screen::Rgb => {
                 let c = self.rgb_edit;
@@ -4858,8 +4851,8 @@ impl App {
                         self.msg.clear();
                         self.screen = Screen::Main;
                     }
-                    KeyCode::Up | KeyCode::Char('k') => self.pt = (self.pt + 9) % 10,
-                    KeyCode::Down | KeyCode::Char('j') => self.pt = (self.pt + 1) % 10,
+                    KeyCode::Up | KeyCode::Char('k') => self.pt = (self.pt + 7) % 8,
+                    KeyCode::Down | KeyCode::Char('j') => self.pt = (self.pt + 1) % 8,
                     KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') => {
                         let dir = if matches!(k, KeyCode::Left | KeyCode::Char('h')) { -1 } else { 1 };
                         if self.pt == 0 {
